@@ -361,6 +361,10 @@ export class ComchainUserAccount extends UserAccount {
         return this.jsonData.active
     }
 
+    public get status () {
+        return this.jsonData.status
+    }
+
     public async getSymbol () {
         const currencyMgr = await this.getCurrencyMgr()
         let currencies = currencyMgr.customization.getCurrencies()
