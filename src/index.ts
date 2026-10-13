@@ -602,12 +602,17 @@ export class ComchainUserAccount extends UserAccount {
         let state = 'firstTry'
         requestCredentialsFromUserFn =
             requestCredentialsFromUserFn || this.parent.requestLocalPassword
+        // The wallet of the comchain library is only usable once a
+        // server endpoint was acquired, which ``getCurrencyMgr()``
+        // does on first call. Nothing else is guaranteed to have
+        // done it yet (no balance may have been loaded).
+        const { wallet } = await this.getCurrencyMgr()
         while (true) {
             password = await requestCredentialsFromUserFn(state, this)
             try {
                 return [
                     password,
-                    this.backends.comchain.wallet.getWalletFromPrivKeyFile(
+                    wallet.getWalletFromPrivKeyFile(
                         JSON.stringify(this.jsonData.wallet),
                         password
                     ),
@@ -1029,6 +1034,79 @@ if (import.meta.vitest) {
             await account.getCurrencyMgr()
 
             expect(mock).toHaveBeenCalledWith('test-server')
+        })
+    })
+
+    /**
+     * Build a ComchainUserAccount-shaped object whose comchain
+     * library mimics jsc3l: its ``wallet`` is only reachable once an
+     * endpoint was acquired, which ``getCurrencyMgr()`` does.
+     */
+    function makeAccountWithoutServer () {
+        const wallet = {
+            getWalletFromPrivKeyFile: vi.fn((_json: string, pwd: string) => {
+                if (pwd !== 'good') {
+                    throw new Error('Key derivation failed')
+                }
+                return { clear: 'wallet' }
+            }),
+        }
+        const comchain: any = {
+            connection: { endpoint: null as string | null },
+            get wallet () {
+                if (!this.connection.endpoint) {
+                    throw new Error('An endpoint need to have been acquired.')
+                }
+                return wallet
+            },
+            getCurrencyMgr: vi.fn(async () => {
+                comchain.connection.endpoint = 'https://node.example.com/'
+                return { wallet }
+            }),
+        }
+        return {
+            backends: { comchain },
+            jsonData: { wallet: { server: { name: 'test-server' } } },
+            _errorsCache: new Map<Error, Error>(),
+            getCurrencyMgr: ComchainUserAccount.prototype['getCurrencyMgr'],
+            _unlockWallet: ComchainUserAccount.prototype['_unlockWallet'],
+            requestCredentials: ComchainUserAccount.prototype.requestCredentials,
+            unlockWallet: ComchainUserAccount.prototype.unlockWallet,
+        }
+    }
+
+    describe('ComchainUserAccount wallet unlock', () => {
+
+        it('should accept the right password before any endpoint was acquired', async () => {
+            const account = makeAccountWithoutServer()
+            const askPassword = vi.fn()
+                .mockResolvedValueOnce('good')
+                .mockRejectedValue(new Error('password asked again'))
+
+            expect(await account.requestCredentials(askPassword)).toBe('good')
+            expect(askPassword).toHaveBeenCalledTimes(1)
+        })
+
+        it('should return the decrypted wallet before any endpoint was acquired', async () => {
+            const account = makeAccountWithoutServer()
+            const askPassword = vi.fn()
+                .mockResolvedValueOnce('good')
+                .mockRejectedValue(new Error('password asked again'))
+
+            expect(await account.unlockWallet(askPassword)).toEqual(
+                { clear: 'wallet' }
+            )
+        })
+
+        it('should ask again, flagging the failure, on a wrong password', async () => {
+            const account = makeAccountWithoutServer()
+            const askPassword = vi.fn()
+                .mockResolvedValueOnce('bad')
+                .mockResolvedValueOnce('good')
+
+            expect(await account.requestCredentials(askPassword)).toBe('good')
+            expect(askPassword.mock.calls.map((c: any[]) => c[0]))
+                .toEqual(['firstTry', 'failedUnlock'])
         })
     })
 }
