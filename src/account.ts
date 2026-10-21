@@ -83,7 +83,18 @@ export class ComchainAccount extends Account implements t.IAccount {
         recipientMemo: string = senderMemo,
         signal: AbortSignal,
     ) {
-        // On comchain, account transfer is managed through the owner account
+        // On comchain, account transfer is managed through the owner
+        // account, which must be the wallet the recipient pays from.
+        const source = (recipient as any).fromUserAccount
+        if (
+            source?.internalId !== this.parent.internalId ||
+            (recipient as any).backendId !== this.parent.parent.internalId
+        ) {
+            throw new Error(
+                `Recipient is bound to source wallet ${source?.internalId}, ` +
+                    `not to ${this.parent.internalId}`,
+            )
+        }
         return await recipient.prepareTransfer(amount, senderMemo, recipientMemo, signal)
     }
 
@@ -111,4 +122,61 @@ export class ComchainAccount extends Account implements t.IAccount {
         return await this.parent.isBusinessForFinanceBackend()
     }
 
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    /**
+     * Nant account of wallet ``comchain:aaaa`` in currency
+     * ``comchain:Test``.
+     */
+    function makeAccount () {
+        const wallet = {
+            internalId: 'comchain:aaaa',
+            parent: { internalId: 'comchain:Test' },
+        }
+        return new ComchainAccount({}, wallet, { comchain: { type: 'Nant' } })
+    }
+
+    function makeRecipient (sourceInternalId: string, backendId = 'comchain:Test') {
+        return {
+            fromUserAccount: { internalId: sourceInternalId },
+            backendId,
+            prepareTransfer: vi.fn(async () => ['planned']),
+        }
+    }
+
+    async function prepareTransfer (recipient: any) {
+        return makeAccount().prepareTransfer(
+            recipient, '5.00', 'memo', 'memo', new AbortController().signal,
+        )
+    }
+
+    describe('ComchainAccount.prepareTransfer', () => {
+
+        it('delegates to a recipient bound to the account wallet', async () => {
+            const recipient = makeRecipient('comchain:aaaa')
+
+            expect(await prepareTransfer(recipient)).toEqual(['planned'])
+        })
+
+        it('refuses a recipient bound to another wallet', async () => {
+            const recipient = makeRecipient('comchain:cccc')
+
+            await expect(prepareTransfer(recipient)).rejects.toThrow(
+                'is bound to source wallet comchain:cccc',
+            )
+            expect(recipient.prepareTransfer).not.toHaveBeenCalled()
+        })
+
+        it('refuses a recipient of another currency', async () => {
+            const recipient = makeRecipient('comchain:aaaa', 'comchain:Other')
+
+            await expect(prepareTransfer(recipient)).rejects.toThrow()
+            expect(recipient.prepareTransfer).not.toHaveBeenCalled()
+        })
+    })
 }

@@ -13,7 +13,12 @@ import { ComchainAccount } from './account'
 import { ComchainRecipient } from './recipient'
 import { ComchainTransaction, isReconversion } from './transaction'
 import { ComchainCreditRequest } from './creditRequest'
-import { intCents2strAmount, strAmount2intCents } from './helpers'
+import {
+    intCents2strAmount,
+    strAmount2intCents,
+    normalizeAddress,
+    isSameAddress,
+} from './helpers'
 import { ttlcache, singleton } from './cache'
 
 interface IJsonDataWithAddress extends t.JsonData {
@@ -572,11 +577,20 @@ export class ComchainUserAccount extends UserAccount {
      * Use `requestLocalPassword` that is provided by the GUI to
      * return the decrypted wallet. You can override this global setting
      * by providing an async function as first argument.
+     *
+     * The decrypted key must be the key of this wallet, so that
+     * nothing is ever signed by another one.
      */
     public async unlockWallet (requestCredentialsFromUserFn?: any) {
         let [_password, wallet] = await this._unlockWallet(
             requestCredentialsFromUserFn
         )
+        if (!isSameAddress(wallet.getAddressString(), this.address)) {
+            throw new Error(
+                `Unlocked key 0x${normalizeAddress(wallet.getAddressString())} ` +
+                    `does not belong to wallet 0x${normalizeAddress(this.address)}`
+            )
+        }
         return wallet
     }
 
@@ -1040,15 +1054,17 @@ if (import.meta.vitest) {
     /**
      * Build a ComchainUserAccount-shaped object whose comchain
      * library mimics jsc3l: its ``wallet`` is only reachable once an
-     * endpoint was acquired, which ``getCurrencyMgr()`` does.
+     * endpoint was acquired, which ``getCurrencyMgr()`` does. The key
+     * it decrypts has address ``unlockedAddress``.
      */
-    function makeAccountWithoutServer () {
+    function makeAccountWithoutServer (unlockedAddress: string = '0xaaaa') {
+        const clearWallet = { getAddressString: () => unlockedAddress }
         const wallet = {
             getWalletFromPrivKeyFile: vi.fn((_json: string, pwd: string) => {
                 if (pwd !== 'good') {
                     throw new Error('Key derivation failed')
                 }
-                return { clear: 'wallet' }
+                return clearWallet
             }),
         }
         const comchain: any = {
@@ -1065,6 +1081,8 @@ if (import.meta.vitest) {
             }),
         }
         return {
+            clearWallet,
+            address: 'aaaa',
             backends: { comchain },
             jsonData: { wallet: { server: { name: 'test-server' } } },
             _errorsCache: new Map<Error, Error>(),
@@ -1093,8 +1111,24 @@ if (import.meta.vitest) {
                 .mockResolvedValueOnce('good')
                 .mockRejectedValue(new Error('password asked again'))
 
-            expect(await account.unlockWallet(askPassword)).toEqual(
-                { clear: 'wallet' }
+            expect(await account.unlockWallet(askPassword)).toBe(
+                account.clearWallet
+            )
+        })
+
+        it('should refuse a decrypted key that is not the key of the wallet', async () => {
+            const account = makeAccountWithoutServer('0xcccc')
+
+            await expect(account.unlockWallet(async () => 'good')).rejects.toThrow(
+                'Unlocked key 0xcccc does not belong to wallet 0xaaaa'
+            )
+        })
+
+        it('should accept its key whatever the case and the 0x prefix', async () => {
+            const account = makeAccountWithoutServer('0xAAAA')
+
+            expect(await account.unlockWallet(async () => 'good')).toBe(
+                account.clearWallet
             )
         })
 

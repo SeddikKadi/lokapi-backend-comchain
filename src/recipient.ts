@@ -287,7 +287,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                 highLimit ?? cc.bcRead.getCmLimitAbove(address),
             ])
 
-        const clearWallet = await this.backends.comchain.unlockWallet()
+        const clearWallet = await this.fromUserAccount.unlockWallet()
 
         const jsonData = await jsc3l.bcTransaction.setAccountParam(
             clearWallet, address,
@@ -336,6 +336,10 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
 
         let transactions = []
 
+        // The planned transactions are signed by the wallet they were
+        // prepared for, whatever happens to this recipient meanwhile.
+        const source = this.fromUserAccount
+
         signal.throwIfAborted()
 
         const {split, symbol} = await this._prepareSplitting(amount, signal)
@@ -355,6 +359,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                 executeData: {
                     fn: this.transferFn.bind(this),
                     args: [
+                        source,
                         transferCm,
                         split.cm,
                         senderMemo,
@@ -375,6 +380,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                 executeData: {
                     fn: this.transferFn.bind(this),
                     args: [
+                        source,
                         transferNant,
                         split.nant,
                         senderMemo,
@@ -391,8 +397,10 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         const jsc3l = this.parent.jsc3l
         const bcTransaction = jsc3l.bcTransaction
         const pledgeFn = bcTransaction.pledgeAccount.bind(bcTransaction)
+        // The issuing wallet, which signs the pledge
+        const source = this.fromUserAccount
 
-        const moneyAccounts = await this.fromUserAccount.getAccounts()
+        const moneyAccounts = await source.getAccounts()
         const nantAccount = moneyAccounts.find((acc) => acc.type === 'Nant')
 
         return [
@@ -406,6 +414,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                     executeData: {
                         fn: this.transferFn.bind(this),
                         args: [
+                            source,
                             pledgeFn,
                             amount,
                             senderMemo,
@@ -418,6 +427,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
     }
 
     private async transferFn (
+        source,
         fn: (
             clearWallet: any,
             destAddress: string,
@@ -430,9 +440,8 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
     ) {
         // XXXvlab: yuck, there need to be a clean up and rationalisation
         //   of these backends and jsonData link madness
-        const comchain = this.backends.comchain
         const jsc3l = this.parent.jsc3l
-        const wallet = comchain.jsonData.wallet
+        const wallet = source.jsonData.wallet
         const destAddress = this.jsonData.comchain.address
         const messageKey = await jsc3l.ajaxReq.getMessageKey(
             `0x${destAddress}`,
@@ -452,7 +461,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             senderMemo,
             recipientMemo,
         )
-        const clearWallet = await this.backends.comchain.unlockWallet()
+        const clearWallet = await source.unlockWallet()
 
         let jsonData: t.JsonData
         try {
@@ -720,4 +729,117 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             'Failed to disable account on the financial backend after 3 attempts'
         )
     }
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    const TX_HASH = '0x' + 'a'.repeat(64)
+
+    /** Comchain user account that unlocks to its ``clearWallet``. */
+    function makeWallet (address: string) {
+        const clearWallet = { address }
+        return {
+            address,
+            internalId: `comchain:${address}`,
+            jsonData: { wallet: { address, message_key: { pub: `pub-${address}` } } },
+            clearWallet,
+            unlockWallet: vi.fn(async () => clearWallet),
+            getAccounts: vi.fn(async () => [
+                { type: 'Nant', getSymbol: async () => 'LEM' },
+            ]),
+        }
+    }
+
+    /**
+     * Recipient bound to ``source`` whose split always is a single
+     * collateralized transfer, on a backend whose comchain library
+     * records the transfers it is asked to sign.
+     */
+    function makeRecipient (source: any) {
+        const bcTransaction = {
+            transferNant: vi.fn(async (..._args: any[]): Promise<string> => TX_HASH),
+            transferCM: vi.fn(async (..._args: any[]): Promise<string> => TX_HASH),
+            pledgeAccount: vi.fn(async (..._args: any[]): Promise<string> => TX_HASH),
+        }
+        const jsc3l = {
+            bcTransaction,
+            ajaxReq: {
+                getMessageKey: vi.fn(async () => ({ public_message_key: 'dest-pub' })),
+                getTransactionInfo: vi.fn(async () => ({
+                    add1: 'dest', hash: TX_HASH, sent: 500, status: 0,
+                    time: 0, addr_from: '0xaaaa', addr_to: '0xbbbb',
+                    direction: 2, type: 'transfer',
+                })),
+            },
+            memo: {
+                getTxMemoCipheredData: vi.fn((senderPub: string) => ({ senderPub })),
+            },
+        }
+        const backend = { internalId: 'comchain:Test', jsc3l, jsonData: {} }
+        const recipient: any = new ComchainRecipient(
+            { comchain: source, odoo: {} },
+            backend,
+            { odoo: { name: 'Bob' }, comchain: { address: 'bbbb' } },
+        )
+        recipient._prepareSplitting = vi.fn(async () => ({
+            split: { cm: '0.00', nant: '5.00' },
+            symbol: { nant: 'LEM' },
+        }))
+        return { recipient, bcTransaction, jsc3l }
+    }
+
+    async function prepareTransfer (recipient: any) {
+        return recipient.prepareTransfer(
+            '5.00', 'memo', 'memo', new AbortController().signal,
+        )
+    }
+
+    describe('ComchainRecipient source wallet', () => {
+
+        it('signs with the wallet the transfer was prepared for', async () => {
+            const walletA = makeWallet('aaaa')
+            const walletB = makeWallet('cccc')
+            const { recipient, bcTransaction, jsc3l } = makeRecipient(walletA)
+
+            const [transaction] = await prepareTransfer(recipient)
+            recipient.backends.comchain = walletB
+            await transaction.execute()
+
+            expect(walletA.unlockWallet).toHaveBeenCalledTimes(1)
+            expect(walletB.unlockWallet).not.toHaveBeenCalled()
+            expect(bcTransaction.transferNant.mock.calls[0][0]).toBe(walletA.clearWallet)
+            expect(jsc3l.memo.getTxMemoCipheredData.mock.calls[0][0]).toBe('pub-aaaa')
+        })
+
+        it('does not sign when the source wallet refuses to unlock', async () => {
+            const source = makeWallet('aaaa')
+            source.unlockWallet.mockRejectedValue(
+                new Error('Unlocked key 0xcccc does not belong to wallet 0xaaaa'),
+            )
+            const { recipient, bcTransaction } = makeRecipient(source)
+
+            const [transaction] = await prepareTransfer(recipient)
+
+            await expect(transaction.execute()).rejects.toThrow(
+                'does not belong to wallet',
+            )
+            expect(bcTransaction.transferNant).not.toHaveBeenCalled()
+        })
+
+        it('signs a pledge with the issuing wallet it was prepared for', async () => {
+            const issuer = makeWallet('aaaa')
+            const other = makeWallet('cccc')
+            const { recipient, bcTransaction } = makeRecipient(issuer)
+
+            const [pledge] = await recipient.preparePledge(5, 'memo')
+            recipient.backends.comchain = other
+            await pledge.execute()
+
+            expect(other.unlockWallet).not.toHaveBeenCalled()
+            expect(bcTransaction.pledgeAccount.mock.calls[0][0]).toBe(issuer.clearWallet)
+        })
+    })
 }

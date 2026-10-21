@@ -27,7 +27,40 @@ let strAmount2intCents = (dataStrAmount: string): bigint => {
     return BigInt(dataStrAmount.replace(".", ""))
 }
 
-export { intCents2strAmount, strAmount2intCents }
+/**
+ * Return a wallet address the way it is stored: lower case, without the
+ * ``0x`` prefix.
+ *
+ * @example
+ * ```ts @import.meta.vitest
+ * expect(normalizeAddress("0xABcd")).toBe("abcd")
+ * expect(normalizeAddress("abcd")).toBe("abcd")
+ * ```
+ */
+let normalizeAddress = (address: string): string => {
+    return address.toLowerCase().replace(/^0x/, "")
+}
+
+/**
+ * Tell whether two addresses are the same wallet, whatever their case
+ * and with or without the ``0x`` prefix.
+ *
+ * @example
+ * ```ts @import.meta.vitest
+ * expect(isSameAddress("0xABcd", "abcd")).toBe(true)
+ * expect(isSameAddress("abcd", "abce")).toBe(false)
+ * ```
+ */
+let isSameAddress = (a: string, b: string): boolean => {
+    return normalizeAddress(a) === normalizeAddress(b)
+}
+
+export {
+    intCents2strAmount,
+    strAmount2intCents,
+    normalizeAddress,
+    isSameAddress,
+}
 
 /* @skip-prod-transpilation */
 if (import.meta.vitest) {
