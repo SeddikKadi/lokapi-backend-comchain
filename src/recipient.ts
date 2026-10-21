@@ -25,6 +25,14 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         //return `${this.backendId}/user/${this.jsonData.comchain.address}`
     }
 
+    /**
+     * Comchain addresses are hexadecimal, written with or without
+     * ``0x`` and in any case.
+     */
+    protected normalizeWalletKey (walletKey: string): string {
+        return walletKey.toLowerCase().replace(/^comchain:0x/, 'comchain:')
+    }
+
     getSymbol () {
         return this.fromUserAccount.getSymbol()
     }
@@ -778,7 +786,9 @@ if (import.meta.vitest) {
                 getTxMemoCipheredData: vi.fn((senderPub: string) => ({ senderPub })),
             },
         }
-        const backend = { internalId: 'comchain:Test', jsc3l, jsonData: {} }
+        const backend = {
+            internalId: 'comchain:Test', uri: 'comchain://Test', jsc3l, jsonData: {},
+        }
         const recipient: any = new ComchainRecipient(
             { comchain: source, odoo: {} },
             backend,
@@ -840,6 +850,22 @@ if (import.meta.vitest) {
 
             expect(other.unlockWallet).not.toHaveBeenCalled()
             expect(bcTransaction.pledgeAccount.mock.calls[0][0]).toBe(issuer.clearWallet)
+        })
+    })
+
+    describe('ComchainRecipient wallet designation', () => {
+
+        it('accepts its address with a 0x prefix and in any case', () => {
+            const { recipient } = makeRecipient(makeWallet('aaaa'))
+
+            expect(recipient.isWalletDesignatedBy('comchain:0xBBBB')).toBe(true)
+            expect(recipient.isWalletDesignatedBy('comchain://Test/wallet/BBBB')).toBe(true)
+        })
+
+        it('refuses another address', () => {
+            const { recipient } = makeRecipient(makeWallet('aaaa'))
+
+            expect(recipient.isWalletDesignatedBy('comchain:cccc')).toBe(false)
         })
     })
 }
