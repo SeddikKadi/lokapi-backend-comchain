@@ -1,6 +1,8 @@
 import { t, e } from '@lokavaluto/lokapi'
 import { BridgeObject, Transaction } from '@lokavaluto/lokapi/build/backend'
 
+import { normalizeAddress } from './helpers'
+
 
 export function isReconversion(jsonData, backend) {
     if (jsonData.direction !== 1) return false
@@ -74,6 +76,17 @@ export class ComchainTransaction extends Transaction implements t.ITransaction {
         return this.jsonData.odoo.addressResolve[add.substring(2)]?.public_name || add
     }
 
+    /**
+     * Address of the counterparty's wallet, without ``0x`` and in lower
+     * case, or ``null`` for an administrative operation.
+     */
+    get relatedIdent () {
+        const direction = this.jsonData.comchain.direction === 2
+        const add = this.jsonData.comchain[direction ? 'addr_from' : 'addr_to']
+        if (add === 'Admin') return null
+        return normalizeAddress(add)
+    }
+
     get isTopUp () {
         if (this.jsonData.comchain.direction !== 2) return false
 
@@ -106,4 +119,35 @@ export class ComchainTransaction extends Transaction implements t.ITransaction {
         }
         return tags
     }
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect } = import.meta.vitest
+
+    function makeTransaction (direction: number, addrFrom: string, addrTo: string) {
+        return new ComchainTransaction({}, {}, {
+            comchain: {
+                amount: 100, status: 0, time: 0, hash: '0x1', type: 'transfer',
+                direction, addr_from: addrFrom, addr_to: addrTo,
+            },
+            odoo: { addressResolve: {} },
+        })
+    }
+
+    describe('ComchainTransaction.relatedIdent', () => {
+
+        it('is the sender address of a received transaction', () => {
+            expect(makeTransaction(2, '0xBBBB', '0xaaaa').relatedIdent).toBe('bbbb')
+        })
+
+        it('is the receiver address of a sent transaction', () => {
+            expect(makeTransaction(1, '0xaaaa', '0xCCCC').relatedIdent).toBe('cccc')
+        })
+
+        it('is null for an administrative operation', () => {
+            expect(makeTransaction(2, 'Admin', '0xaaaa').relatedIdent).toBeNull()
+        })
+    })
 }
