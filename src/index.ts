@@ -1,7 +1,7 @@
 import Jsc3lAbstract from '@com-chain/jsc3l'
 import * as Jsc3lException from '@com-chain/jsc3l/build/exception'
 
-import { t, e } from '@lokavaluto/lokapi'
+import { t, e, walletLabel } from '@lokavaluto/lokapi'
 import { mux } from '@lokavaluto/lokapi/build/generator'
 import { makePasswordChecker } from '@lokavaluto/lokapi/build/backend/utils'
 import { BackendAbstract } from '@lokavaluto/lokapi/build/backend'
@@ -306,15 +306,25 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
     private async _registerWallet (
         cipheredWallet: t.JsonData,
         messageKey: string,
-        active: boolean
+        active: boolean,
+        label?: string,
     ) {
 
-        const res = await this.backends.odoo.$post('/comchain/register', {
-            address: cipheredWallet.address,
-            wallet: JSON.stringify(cipheredWallet),
-            message_key: messageKey,
-            active,
-        })
+        let res
+        try {
+            res = await this.backends.odoo.$post('/comchain/register', {
+                address: cipheredWallet.address,
+                wallet: JSON.stringify(cipheredWallet),
+                message_key: messageKey,
+                active,
+                ...(label !== undefined && { label }),
+            })
+        } catch (err) {
+            // e.g. a name already used by another wallet of the person
+            const reason = walletLabel.walletLabelErrorFromResponse(err)
+            if (reason) throw new e.InvalidWalletLabel(reason, err.data)
+            throw err
+        }
         if (res.error) {
             console.error(`Failed to create user account: ${res.error}`)
             if (res.error === 'account already exists') {
@@ -334,6 +344,7 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
             address: cipheredWallet.address,
             wallet: cipheredWallet,
             message_key: messageKey,
+            ...(label !== undefined && { label }),
         })
     }
 
@@ -360,14 +371,22 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
 
     public async createUserAccount ({
         password,
-    }): Promise<ComchainUserAccount> {
+        label,
+    }: { password: string, label?: string }): Promise<ComchainUserAccount> {
+        // Check the name before generating keys; Odoo checks it again,
+        // with the uniqueness among the person's wallets.
+        if (label !== undefined) {
+            const reason = walletLabel.checkWalletLabelFormat(label)
+            if (reason) throw new e.InvalidWalletLabel(reason)
+            label = walletLabel.normalizeWalletLabel(label)
+        }
         const { currencyIdent } = parseUri(this.uri)
         const currencyMgr = await this.jsc3l.getCurrencyMgr(currencyIdent)
         const wallet = await currencyMgr.wallet.createWallet()
         const cipheredWallet = wallet.encryptWallet(password)
         const messageKey = wallet.messageKeysFromWallet()
 
-        return await this._registerWallet(cipheredWallet, messageKey, false)
+        return await this._registerWallet(cipheredWallet, messageKey, false, label)
 
     }
 
@@ -1403,6 +1422,78 @@ if (import.meta.vitest) {
 
             expect(recipient.fromUserAccount).toBe(refreshed['comchain:aaaa'])
             expect(before[0].fromUserAccount).toBe(userAccounts['comchain:aaaa'])
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    function registrationBackend () {
+        const backend: any = Object.create(ComchainBackendAbstract.prototype)
+        Object.defineProperty(backend, 'uri', { value: 'comchain://Test' })
+        const cipheredWallet = { address: 'abcd', server: { name: 'Test' } }
+        const createWallet = vi.fn(async () => ({
+            encryptWallet: vi.fn(() => cipheredWallet),
+            messageKeysFromWallet: vi.fn(() => 'message-key'),
+        }))
+        Object.defineProperty(backend, 'jsc3l', {
+            value: { getCurrencyMgr: vi.fn(async () => ({ wallet: { createWallet } })) },
+        })
+        const post = vi.fn(async (_path: string, _body: any) => true)
+        backend.backends = { odoo: { $post: post } }
+        backend.getSubBackend = vi.fn((_jsc3l, data) => data)
+        return { backend, post, createWallet }
+    }
+
+    describe('ComchainBackend wallet name at creation', () => {
+        it('registers the trimmed name with the wallet and returns it immediately', async () => {
+            const { backend, post } = registrationBackend()
+            const wallet = await backend.createUserAccount({ password: 'secret', label: '  Shop  ' })
+            expect(post).toHaveBeenCalledWith('/comchain/register', expect.objectContaining({
+                address: 'abcd', label: 'Shop', active: false,
+            }))
+            expect(post).toHaveBeenCalledTimes(1)
+            expect(wallet.label).toBe('Shop')
+        })
+
+        it.each([
+            ['', 'required'],
+            ['   ', 'required'],
+            ['x'.repeat(31), 'too-long'],
+            ['a/b', 'invalid-characters'],
+            ["atelier'", 'invalid-characters'],
+        ])('refuses the invalid name %j before generating keys', async (label, reason) => {
+            const { backend, post, createWallet } = registrationBackend()
+            await expect(backend.createUserAccount({ password: 'secret', label }))
+                .rejects.toMatchObject({ name: 'InvalidWalletLabel', reason })
+            expect(createWallet).not.toHaveBeenCalled()
+            expect(post).not.toHaveBeenCalled()
+        })
+
+        it('sends the name as stored by Odoo', async () => {
+            const { backend, post } = registrationBackend()
+            await backend.createUserAccount({ password: 'secret', label: ' Shop   2 ' })
+            expect(post.mock.calls[0][1]).toMatchObject({ label: 'Shop 2' })
+        })
+
+        it('reports a name refused by Odoo as InvalidWalletLabel', async () => {
+            const { backend, post } = registrationBackend()
+            post.mockRejectedValueOnce(new httpRequestExc.HttpError(
+                400, 'BAD REQUEST',
+                JSON.stringify({ code: 400, description: '<p>[label-not-unique] Taken.</p>' }),
+                null,
+            ))
+            await expect(backend.createUserAccount({ password: 'secret', label: 'Shop' }))
+                .rejects.toMatchObject({ name: 'InvalidWalletLabel', reason: 'not-unique' })
+        })
+
+        it('keeps the legacy registration payload when no name was provided', async () => {
+            const { backend, post } = registrationBackend()
+            await backend.createUserAccount({ password: 'secret' })
+            expect(post.mock.calls[0][1]).not.toHaveProperty('label')
         })
     })
 }
