@@ -258,26 +258,14 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
         return recipients
     }
 
-    public makeCreditRequest (jsonData: t.JsonData): Promise<t.ICreditRequest> {
-        const creditRequests = []
-        if (Object.keys(this.userAccounts).length === 0) {
-            throw new Error(
-                'Current user has no account in comchain. Unsupported yet.'
-            )
+    public makeCreditRequest (
+        jsonData: t.JsonData, issuer?: UserAccount,
+    ): Promise<t.ICreditRequest> {
+        const source = this.getSourceUserAccount(issuer)
+        if (jsonData.monujo_backend[0] !== this.internalId) {
+            throw new e.PermissionDenied('Credit request belongs to another currency')
         }
-        if (Object.keys(this.userAccounts).length > 1) {
-            // We will need to select one of the source userAccount of the
-            // current logged in user
-            throw new Error(
-                'Current user has more than one account in comchain. ' +
-                    'Unsupported yet.'
-            )
-        }
-
-        const userAccount = Object.values(
-            this.userAccounts
-        )[0] as ComchainUserAccount
-        return userAccount.makeCreditRequest(jsonData)
+        return source.makeCreditRequest(jsonData)
     }
 
     public async * getTransactions (opts: any): AsyncGenerator {
@@ -1494,6 +1482,67 @@ if (import.meta.vitest) {
             const { backend, post } = registrationBackend()
             await backend.createUserAccount({ password: 'secret' })
             expect(post.mock.calls[0][1]).not.toHaveProperty('label')
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    describe('ComchainBackend.makeCreditRequest issuing wallet', () => {
+
+        /** Backend ``comchain:Test`` whose user has wallets ``aaaa`` and ``bbbb``. */
+        function makeBackend () {
+            const backend: any = Object.create(ComchainBackendAbstract.prototype)
+            Object.defineProperty(backend, 'internalId', { value: 'comchain:Test' })
+            const makeWallet = (address: string) => ({
+                internalId: `comchain:${address}`,
+                parent: backend,
+                active: true,
+                makeCreditRequest: vi.fn(async () => address),
+            })
+            const first = makeWallet('aaaa')
+            const second = makeWallet('bbbb')
+            Object.defineProperty(backend, 'userAccounts', {
+                value: { [first.internalId]: first, [second.internalId]: second },
+            })
+            return { backend, first, second }
+        }
+
+        const data = { monujo_backend: ['comchain:Test', 'cccc'] }
+
+        it('builds the credit request from the selected issuing wallet', async () => {
+            const { backend, first, second } = makeBackend()
+
+            expect(await backend.makeCreditRequest(data, second)).toBe('bbbb')
+            expect(first.makeCreditRequest).not.toHaveBeenCalled()
+            expect(second.makeCreditRequest).toHaveBeenCalledWith(data)
+        })
+
+        it('refuses to choose between several wallets', () => {
+            const { backend } = makeBackend()
+
+            expect(() => backend.makeCreditRequest(data)).toThrow(
+                'source wallet must be specified',
+            )
+        })
+
+        it('refuses an issuing wallet of another backend', () => {
+            const { backend, second } = makeBackend()
+
+            expect(() => backend.makeCreditRequest(
+                data, { ...second, parent: {} },
+            )).toThrow('is not a wallet of the current user')
+        })
+
+        it('refuses a credit request of another currency', () => {
+            const { backend, second } = makeBackend()
+
+            expect(() => backend.makeCreditRequest(
+                { monujo_backend: ['comchain:Other', 'cccc'] }, second,
+            )).toThrow('another currency')
         })
     })
 }

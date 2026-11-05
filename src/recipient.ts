@@ -569,7 +569,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
      * to mirror the active state.
      */
     public async validateCreation () {
-        if (!(await this.parent.hasUserAccountValidationRights())) {
+        if (!(await this.fromUserAccount.hasUserAccountValidationRights())) {
             throw new e.PermissionDenied(
                 'You need to be admin to validate creation of wallet',
             )
@@ -599,16 +599,12 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
      * @returns Object
      */
     public async discardCreateRequest (): Promise<void> {
-        const address = this.jsonData.comchain.address
-        const recipient_id = this.jsonData.odoo.id
-        await this.backends.odoo.$post(`/comchain/discard`, {
-            accounts: [
-                {
-                    recipient_id,
-                    address,
-                },
-            ],
-        })
+        if (!(await this.fromUserAccount.hasUserAccountValidationRights())) {
+            throw new e.PermissionDenied('This wallet cannot discard account creation')
+        }
+        await this.fromUserAccount.lccApi.$post(
+            `/wallet/${this.ident}/discard`, null, 'wallet/0',
+        )
     }
 
     @ttlcache({ttl: 15})
@@ -651,12 +647,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         limits: { editable: boolean },
         status: { editable: boolean },
     }> {
-        const callerAccounts = Object.values(this.parent.userAccounts) as any[]
-        const callerIsActive = callerAccounts.some(
-            (a: any) => a.active
-        )
-
-        if (!callerIsActive) {
+        if (!(await this.fromUserAccount.canSetPermissions())) {
             return {
                 accountType: { editable: false, warnings: [] },
                 limits: { editable: false },
@@ -866,6 +857,72 @@ if (import.meta.vitest) {
             const { recipient } = makeRecipient(makeWallet('aaaa'))
 
             expect(recipient.isWalletDesignatedBy('comchain:cccc')).toBe(false)
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    describe('ComchainRecipient administration rights', () => {
+
+        /**
+         * Recipient bound to an administrator wallet without any right,
+         * in a backend where another wallet of the user has them all.
+         */
+        function makeRecipient () {
+            const source = {
+                hasUserAccountValidationRights: vi.fn(async () => false),
+                canSetPermissions: vi.fn(async () => false),
+                lccApi: { $post: vi.fn(async () => true) },
+                getCurrencyMgr: vi.fn(async () => ({
+                    bcRead: { getAccountStatus: async () => 1 },
+                })),
+            }
+            const backend = {
+                hasUserAccountValidationRights: async () => true,
+                userAccounts: { other: { active: true } },
+            }
+            const recipient = new ComchainRecipient(
+                { comchain: source },
+                backend,
+                { comchain: { address: 'bbbb' }, odoo: { id: 1 } },
+            )
+            return { source, recipient }
+        }
+
+        it('does not borrow activation rights from another wallet', async () => {
+            const { source, recipient } = makeRecipient()
+
+            await expect(recipient.validateCreation()).rejects.toThrow('admin')
+            expect(source.getCurrencyMgr).not.toHaveBeenCalled()
+            await expect(recipient.discardCreateRequest()).rejects.toThrow(
+                'cannot discard',
+            )
+            expect(source.lccApi.$post).not.toHaveBeenCalled()
+        })
+
+        it('discards a pending wallet through the selected wallet', async () => {
+            const { source, recipient } = makeRecipient()
+            source.hasUserAccountValidationRights.mockResolvedValue(true)
+
+            await recipient.discardCreateRequest()
+
+            expect(source.lccApi.$post).toHaveBeenCalledWith(
+                '/wallet/bbbb/discard', null, 'wallet/0',
+            )
+        })
+
+        it('does not offer edition based on the rights of another wallet', async () => {
+            const { recipient } = makeRecipient()
+
+            expect(await recipient.getAccountEditCapabilities()).toEqual({
+                accountType: { editable: false, warnings: [] },
+                limits: { editable: false },
+                status: { editable: false },
+            })
         })
     })
 }
