@@ -8,6 +8,13 @@ import { ComchainTransaction } from './transaction'
 import { intCents2strAmount, strAmount2intCents } from './helpers'
 import { ttlcache, singleton } from './cache'
 
+/** Delay between two requests about a submitted transaction. */
+const CONFIRMATION_POLL_MS = 500
+/** How long failing requests about a submitted transaction are retried. */
+const CONFIRMATION_ERROR_TIMEOUT_MS = 10000
+/** How long a submitted transaction is waited for before giving up. */
+const CONFIRMATION_TIMEOUT_MS = 60000
+
 
 export class ComchainRecipient extends Recipient implements t.IRecipient {
 
@@ -262,8 +269,8 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
      *   - ``status``: boolean → ``1`` / ``0``
      *
      * After the transaction is submitted, polls until the
-     * transaction is mined (blockHash present) or a 10 s timeout
-     * is reached.
+     * transaction is mined (blockHash present) or a timeout is
+     * reached (see ``waitForTransaction()``).
      */
     async updateAccountForFinancialBackend(accountData: {
         status?: boolean,
@@ -310,29 +317,58 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             throw new Error('Transaction ID has invalid format')
         }
 
-        let transactionInfo: t.JsonData
-        let totalTime = 0
+        const transactionInfo = await this.waitForTransaction(
+            jsonData,
+            (info) => !!(info.transaction as any)?.blockHash,
+        )
+
+        return transactionInfo.transaction
+    }
+
+    /**
+     * Ask the comchain API about the submitted transaction ``hash``
+     * until ``isConfirmed(info)`` holds, and return that info.
+     *
+     * Gives up with ``PaymentConfirmationMissing`` after 10 s of
+     * failing requests, or when the transaction is still not
+     * confirmed after a minute: the chain can accept a transaction
+     * and never apply it, for instance a pledge refused by its
+     * contract.
+     */
+    private async waitForTransaction (
+        hash: any,
+        isConfirmed: (info: t.JsonData) => boolean,
+    ): Promise<t.JsonData> {
+        const jsc3l = this.parent.jsc3l
+        const wait = () => new Promise(
+            (resolve) => setTimeout(resolve, CONFIRMATION_POLL_MS)
+        )
+        const deadline = Date.now() + CONFIRMATION_TIMEOUT_MS
+        let failingTime = 0
         while (true) {
+            let transactionInfo: t.JsonData
             try {
-                transactionInfo = await jsc3l.ajaxReq.getTransactionInfo(
-                    jsonData,
-                )
+                transactionInfo = await jsc3l.ajaxReq.getTransactionInfo(hash)
             } catch (err) {
-                totalTime += 500
-                if (totalTime >= 10000) {
+                failingTime += CONFIRMATION_POLL_MS
+                if (failingTime >= CONFIRMATION_ERROR_TIMEOUT_MS) {
                     console.error('Timeout or Confirmation Missing', err)
                     throw new e.PaymentConfirmationMissing(
                         "Couldn't get information on last accepted transaction within 10 seconds.",
                     )
                 }
-                await new Promise((resolve) => setTimeout(resolve, 500))
+                await wait()
                 continue
             }
-            if ((transactionInfo.transaction as any)?.blockHash) break
-            await new Promise((resolve) => setTimeout(resolve, 500))
+            if (isConfirmed(transactionInfo)) return transactionInfo
+            if (Date.now() >= deadline) {
+                console.error('Transaction not confirmed', hash, transactionInfo)
+                throw new e.PaymentConfirmationMissing(
+                    'The last accepted transaction was not confirmed within a minute.',
+                )
+            }
+            await wait()
         }
-
-        return transactionInfo.transaction
     }
 
     async prepareTransfer(
@@ -510,30 +546,10 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             throw new Error('Transaction ID has invalid format')
         }
 
-        let transactionInfo: t.JsonData
-        let totalTime = 0
-        while (true) {
-            try {
-                transactionInfo = await jsc3l.ajaxReq.getTransactionInfo(
-                    jsonData,
-                )
-            } catch (err) {
-                totalTime += 500
-                if (totalTime >= 10000) {
-                    console.error('Timeout or Confirmation Missing', err)
-                    throw new e.PaymentConfirmationMissing(
-                        "Couldn't get information on last accepted transaction within 10 seconds.",
-                    )
-                }
-                await new Promise((resolve) => setTimeout(resolve, 500))
-                continue
-            }
-
-            if (transactionInfo.add1)
-                break
-            await new Promise((resolve) => setTimeout(resolve, 500))
-        }
-
+        const transactionInfo = await this.waitForTransaction(
+            jsonData,
+            (info) => !!info.add1,
+        )
 
         let reconversionStatusResolve = {}
         reconversionStatusResolve[`${this.backendId}/tx/${transactionInfo.hash}`] = false
@@ -861,6 +877,62 @@ if (import.meta.vitest) {
             })
             expect(issuer.unlockWallet).not.toHaveBeenCalled()
             expect(bcTransaction.pledgeAccount).not.toHaveBeenCalled()
+        })
+    })
+
+    describe('ComchainRecipient transaction confirmation', () => {
+
+        /** Execute ``transaction`` while time passes for ``ms``. */
+        async function executeDuring (transaction: any, ms: number) {
+            vi.useFakeTimers()
+            try {
+                const outcome = transaction.execute().then(
+                    (result: any) => ({ result }),
+                    (error: any) => ({ error }),
+                )
+                await vi.advanceTimersByTimeAsync(ms)
+                return await outcome
+            } finally {
+                vi.useRealTimers()
+            }
+        }
+
+        it('waits for a transaction the API does not know yet', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            const confirmed = await jsc3l.ajaxReq.getTransactionInfo()
+            jsc3l.ajaxReq.getTransactionInfo
+                .mockResolvedValueOnce({ transaction: {} } as any)
+                .mockResolvedValueOnce({ transaction: {} } as any)
+                .mockResolvedValue(confirmed)
+
+            const [transaction] = await prepareTransfer(recipient)
+            const { result, error }: any = await executeDuring(transaction, 2000)
+
+            expect(error).toBeUndefined()
+            expect(result.jsonData.comchain.hash).toBe(TX_HASH)
+        })
+
+        it('gives up on a transaction the chain accepted but never applied', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            jsc3l.ajaxReq.getTransactionInfo.mockResolvedValue(
+                { transaction: { blockHash: '0x1' } } as any
+            )
+
+            const [pledge] = await recipient.preparePledge(5, 'memo')
+            const { error }: any = await executeDuring(pledge, 61000)
+
+            expect(error).toMatchObject({ name: 'PaymentConfirmationMissing' })
+        })
+
+        it('gives up after 10 seconds of failing requests', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            jsc3l.ajaxReq.getTransactionInfo.mockRejectedValue(new Error('down'))
+
+            const [transaction] = await prepareTransfer(recipient)
+            const { error }: any = await executeDuring(transaction, 10000)
+
+            expect(error).toMatchObject({ name: 'PaymentConfirmationMissing' })
+            expect(jsc3l.ajaxReq.getTransactionInfo).toHaveBeenCalledTimes(20)
         })
     })
 
