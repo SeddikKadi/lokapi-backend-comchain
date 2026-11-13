@@ -407,6 +407,13 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         const pledgeFn = bcTransaction.pledgeAccount.bind(bcTransaction)
         // The issuing wallet, which signs the pledge
         const source = this.fromUserAccount
+        // The chain accepts a pledge signed by a wallet without that
+        // right and silently ignores it: refuse before signing.
+        if (!(await source.hasCreditRequestValidationRights())) {
+            throw new e.PermissionDenied(
+                'This wallet is not allowed to credit accounts'
+            )
+        }
 
         const moneyAccounts = await source.getAccounts()
         const nantAccount = moneyAccounts.find((acc) => acc.type === 'Nant')
@@ -746,6 +753,7 @@ if (import.meta.vitest) {
             jsonData: { wallet: { address, message_key: { pub: `pub-${address}` } } },
             clearWallet,
             unlockWallet: vi.fn(async () => clearWallet),
+            hasCreditRequestValidationRights: vi.fn(async () => true),
             getAccounts: vi.fn(async () => [
                 { type: 'Nant', getSymbol: async () => 'LEM' },
             ]),
@@ -841,6 +849,18 @@ if (import.meta.vitest) {
 
             expect(other.unlockWallet).not.toHaveBeenCalled()
             expect(bcTransaction.pledgeAccount.mock.calls[0][0]).toBe(issuer.clearWallet)
+        })
+
+        it('refuses a pledge from a wallet that may not credit accounts', async () => {
+            const issuer = makeWallet('aaaa')
+            issuer.hasCreditRequestValidationRights.mockResolvedValue(false)
+            const { recipient, bcTransaction } = makeRecipient(issuer)
+
+            await expect(recipient.preparePledge(5, 'memo')).rejects.toMatchObject({
+                name: 'PermissionDenied',
+            })
+            expect(issuer.unlockWallet).not.toHaveBeenCalled()
+            expect(bcTransaction.pledgeAccount).not.toHaveBeenCalled()
         })
     })
 
