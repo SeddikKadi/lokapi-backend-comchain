@@ -1200,7 +1200,7 @@ if (import.meta.vitest) {
 
 /* @skip-prod-transpilation */
 if (import.meta.vitest) {
-    const { describe, it, expect } = import.meta.vitest
+    const { describe, it, expect, vi } = import.meta.vitest
 
     /**
      * Backend ``comchain:Test`` whose current user has the given
@@ -1339,6 +1339,20 @@ if (import.meta.vitest) {
             expect(backend.makeRecipients(data, userAccounts['comchain:aaaa'])).toBe(fromA)
             expect(fromB).not.toBe(fromA)
             expect(fromB[0].fromUserAccount).toBe(userAccounts['comchain:bbbb'])
+        })
+
+        it('sets a favorite on one wallet of a recipient with several', async () => {
+            const { backend, userAccounts } = makeBackend([{ address: 'aaaa', active: true }])
+            const $post = vi.fn(async () => ({}))
+            userAccounts['comchain:aaaa'].lccApi = { $post }
+            const data = { ...partner(['dddd', 'eeee']), wallet_favorites: {} }
+
+            const [first, second] = backend.makeRecipients(data, userAccounts['comchain:aaaa'])
+            await first.toggleFavorite()
+
+            expect($post).toHaveBeenCalledWith('/wallet/dddd/favorite/set', null, 'wallet/0')
+            expect([first.is_favorite, second.is_favorite]).toEqual([true, false])
+            expect(data.wallet_favorites).toEqual({ 'comchain:Test': ['dddd'] })
         })
 
         it('refuses an explicit source of another currency after a cached call', () => {
