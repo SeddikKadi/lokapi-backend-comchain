@@ -564,8 +564,13 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                     amount: -transactionInfo.sent,
                 }),
                 odoo: {
+                    // Like the contacts Odoo gives for past transactions
                     addressResolve: Object.fromEntries([
-                        [destAddress, this.jsonData.odoo],
+                        [destAddress, {
+                            ...this.jsonData.odoo,
+                            wallet_label: this.walletLabel || '',
+                            wallet_has_siblings: this.hasSiblingWallets,
+                        }],
                     ]),
                     reconversionStatusResolve,
                 },
@@ -837,6 +842,28 @@ if (import.meta.vitest) {
             expect(walletB.unlockWallet).not.toHaveBeenCalled()
             expect(bcTransaction.transferNant.mock.calls[0][0]).toBe(walletA.clearWallet)
             expect(jsc3l.memo.getTxMemoCipheredData.mock.calls[0][0]).toBe('pub-aaaa')
+        })
+
+        it('describes the paid wallet in the transaction it returns', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            // Bob has two wallets in this currency; the one paid is "Shop"
+            recipient.jsonData.odoo = {
+                public_name: 'Bob',
+                monujo_backends: { 'comchain:Test': ['bbbb', 'dddd'] },
+                wallet_labels: { 'comchain:Test': { bbbb: 'Shop' } },
+            }
+            jsc3l.ajaxReq.getTransactionInfo.mockResolvedValue({
+                add1: 'dest', hash: TX_HASH, sent: 500, status: 0,
+                time: 0, addr_from: '0xaaaa', addr_to: '0xbbbb',
+                direction: 1, type: 'transfer',
+            })
+
+            const [transaction] = await prepareTransfer(recipient)
+            const payment = await transaction.execute()
+
+            expect(payment.related).toBe('Bob')
+            expect(payment.relatedWalletLabel).toBe('Shop')
+            expect(payment.relatedWalletHasSiblings).toBe(true)
         })
 
         it('does not sign when the source wallet refuses to unlock', async () => {

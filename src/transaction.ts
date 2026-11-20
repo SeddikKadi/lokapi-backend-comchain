@@ -67,13 +67,39 @@ export class ComchainTransaction extends Transaction implements t.ITransaction {
         return this.jsonData.comchain.hash
     }
 
-    get related () {
+    /** Address of the counterparty, or ``Admin`` for an administrative operation. */
+    private get relatedAddress (): string {
         const direction = this.jsonData.comchain.direction === 2
-        let add = this.jsonData.comchain[direction ? 'addr_from' : 'addr_to']
-        if (add === 'Admin') {
-            return 'Admin'
-        }
-        return this.jsonData.odoo.addressResolve[add.substring(2)]?.public_name || add
+        return this.jsonData.comchain[direction ? 'addr_from' : 'addr_to']
+    }
+
+    /** What Odoo knows about the counterparty's wallet, if anything. */
+    private get relatedContact (): any {
+        const add = this.relatedAddress
+        if (add === 'Admin') return undefined
+        return this.jsonData.odoo.addressResolve[add.substring(2)]
+    }
+
+    get related () {
+        return this.relatedContact?.public_name || this.relatedAddress
+    }
+
+    /**
+     * Public name of the counterparty's wallet: its owner can have
+     * several. ``null`` for a wallet without name, an unknown address,
+     * an administrative operation or an older server.
+     */
+    get relatedWalletLabel (): string | null {
+        return this.relatedContact?.wallet_label || null
+    }
+
+    /**
+     * Whether the owner of the counterparty's wallet has several wallets
+     * in this currency: an application then names the wallet next to its
+     * owner, and shows the owner alone otherwise. ``false`` when unknown.
+     */
+    get relatedWalletHasSiblings (): boolean {
+        return this.relatedContact?.wallet_has_siblings === true
     }
 
     /**
@@ -126,15 +152,65 @@ export class ComchainTransaction extends Transaction implements t.ITransaction {
 if (import.meta.vitest) {
     const { describe, it, expect } = import.meta.vitest
 
-    function makeTransaction (direction: number, addrFrom: string, addrTo: string) {
+    function makeTransaction (
+        direction: number, addrFrom: string, addrTo: string, addressResolve: any = {},
+    ) {
         return new ComchainTransaction({}, {}, {
             comchain: {
                 amount: 100, status: 0, time: 0, hash: '0x1', type: 'transfer',
                 direction, addr_from: addrFrom, addr_to: addrTo,
             },
-            odoo: { addressResolve: {} },
+            odoo: { addressResolve },
         })
     }
+
+    describe('ComchainTransaction.relatedWalletLabel', () => {
+
+        const contacts = {
+            bbbb: { public_name: 'Bob', wallet_label: 'Shop' },
+            cccc: { public_name: 'Carol', wallet_label: '' },
+            dddd: { public_name: 'Dave' },
+        }
+
+        it('is the name of the wallet of the other party', () => {
+            expect(makeTransaction(2, '0xbbbb', '0xaaaa', contacts).relatedWalletLabel).toBe('Shop')
+            expect(makeTransaction(1, '0xaaaa', '0xbbbb', contacts).relatedWalletLabel).toBe('Shop')
+        })
+
+        it('is null for an unnamed wallet, an older server or an unknown address', () => {
+            expect(makeTransaction(2, '0xcccc', '0xaaaa', contacts).relatedWalletLabel).toBeNull()
+            expect(makeTransaction(2, '0xdddd', '0xaaaa', contacts).relatedWalletLabel).toBeNull()
+            expect(makeTransaction(2, '0xeeee', '0xaaaa', contacts).relatedWalletLabel).toBeNull()
+        })
+
+        it('is null for an administrative operation', () => {
+            expect(makeTransaction(2, 'Admin', '0xaaaa', contacts).relatedWalletLabel).toBeNull()
+        })
+    })
+
+    describe('ComchainTransaction.relatedWalletHasSiblings', () => {
+
+        const contacts = {
+            bbbb: { public_name: 'Bob', wallet_has_siblings: true },
+            cccc: { public_name: 'Carol', wallet_has_siblings: false },
+            dddd: { public_name: 'Dave' },
+        }
+
+        it('tells that the owner of the other wallet has several', () => {
+            expect(makeTransaction(2, '0xbbbb', '0xaaaa', contacts).relatedWalletHasSiblings).toBe(true)
+            expect(makeTransaction(1, '0xaaaa', '0xbbbb', contacts).relatedWalletHasSiblings).toBe(true)
+        })
+
+        it('is false for a single wallet, an older server or an unknown address', () => {
+            expect(makeTransaction(2, '0xcccc', '0xaaaa', contacts).relatedWalletHasSiblings).toBe(false)
+            expect(makeTransaction(2, '0xdddd', '0xaaaa', contacts).relatedWalletHasSiblings).toBe(false)
+            expect(makeTransaction(2, '0xeeee', '0xaaaa', contacts).relatedWalletHasSiblings).toBe(false)
+        })
+
+        it('is false for an administrative operation', () => {
+            expect(makeTransaction(2, 'Admin', '0xaaaa', contacts).relatedWalletHasSiblings).toBe(false)
+        })
+    })
 
     describe('ComchainTransaction.relatedIdent', () => {
 
