@@ -5,7 +5,7 @@ import { PlannedTransaction } from '@lokavaluto/lokapi/build/backend/odoo/transa
 import { APIError } from '@com-chain/jsc3l/build/exception'
 
 import { ComchainTransaction } from './transaction'
-import { intCents2strAmount, strAmount2intCents } from './helpers'
+import { intCents2strAmount, isSameAddress, strAmount2intCents } from './helpers'
 import { ttlcache, singleton } from './cache'
 
 /** Delay between two requests about a submitted transaction. */
@@ -383,6 +383,17 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         // The planned transactions are signed by the wallet they were
         // prepared for, whatever happens to this recipient meanwhile.
         const source = this.fromUserAccount
+
+        // A person can pay their other wallets, never the wallet paying
+        const sourceAddress = (source as any)?.address
+        if (
+            sourceAddress &&
+            isSameAddress(sourceAddress, this.jsonData.comchain.address)
+        ) {
+            throw new e.PrepareTransferError(
+                'A wallet can not be paid from itself',
+            )
+        }
 
         signal.throwIfAborted()
 
@@ -864,6 +875,16 @@ if (import.meta.vitest) {
             expect(payment.related).toBe('Bob')
             expect(payment.relatedWalletLabel).toBe('Shop')
             expect(payment.relatedWalletHasSiblings).toBe(true)
+        })
+
+        it('refuses to pay the wallet it pays from', async () => {
+            // The recipient is wallet ``bbbb``
+            const { recipient } = makeRecipient(makeWallet('0xBBBB'))
+
+            await expect(prepareTransfer(recipient)).rejects.toThrow(
+                'can not be paid from itself',
+            )
+            expect(recipient._prepareSplitting).not.toHaveBeenCalled()
         })
 
         it('does not sign when the source wallet refuses to unlock', async () => {
