@@ -87,7 +87,9 @@ export class ComchainCreditRequest extends CreditRequest
         const messageKey = await currency.ajaxReq.getMessageKey(
             this.destAddress, false,
         )
-        const data = currency.memo.getTxMemoCipheredData(
+        // The memo functions are on the library itself, not on its
+        // currency manager.
+        const data = currency.jsc3l.memo.getTxMemoCipheredData(
             null, messageKey.public_message_key, null, '',
         )
         // ``unlockWallet()`` refuses a key that is not the issuer's.
@@ -126,9 +128,10 @@ if (import.meta.vitest) {
         const row = { credit_id: 7, amount: 12, explicit_issuer: true,
             monujo_backend: ['comchain:Test', 'bbbb'], wallet_label: 'Shop' }
         const clearWallet = { address: 'aaaa' }
+        // Same members as a currency manager of the comchain library.
         const currency = {
             ajaxReq: { getMessageKey: vi.fn(async () => ({public_message_key:'key'})) },
-            memo: { getTxMemoCipheredData: vi.fn(() => ({})) },
+            jsc3l: { memo: { getTxMemoCipheredData: vi.fn(() => ({})) } },
             bcTransaction: { pledgeAccount: vi.fn(async () => '0xhash') },
         }
         const issuer = {
@@ -148,6 +151,36 @@ if (import.meta.vitest) {
         })
         return {request, issuer, currency, row, clearWallet, odoo}
     }
+    /**
+     * A currency manager built by the comchain library itself, without
+     * network, so that a member the library does not provide is seen.
+     */
+    async function libraryCurrencyMgr () {
+        const { default: Jsc3lAbstract } = await import('@com-chain/jsc3l')
+        class Jsc3l extends (Jsc3lAbstract as any) {
+            persistentStore = { get: () => null, set: () => {}, del: () => {} }
+            httpRequest = async () => { throw new Error('No network in tests') }
+            getConfig = async () => ({ server: { name: 'Test' } })
+        }
+        const currency = await new (Jsc3l as any)().getCurrencyMgr(
+            'Test', 'https://node.test', 'https://repo.test',
+        )
+        currency.ajaxReq.getMessageKey = vi.fn(async () => ({public_message_key:'key'}))
+        currency.bcTransaction.pledgeAccount = vi.fn(async () => '0xhash')
+        return currency
+    }
+    describe('issuance with the comchain library', () => {
+        it('issues and acknowledges with a currency manager of the library', async () => {
+            const {request, issuer, clearWallet} = requestFixture()
+            const currency = await libraryCurrencyMgr()
+            issuer.getCurrencyMgr.mockResolvedValue(currency)
+            await request.validate()
+            expect(currency.bcTransaction.pledgeAccount).toHaveBeenCalledWith(clearWallet, '0xbbbb', 12, {})
+            expect(issuer.lccApi.$post).toHaveBeenCalledWith('/credit-request/validate', {
+                ids:[7], transaction_hash:'0xhash',
+            }, 'credit-request/0')
+        })
+    })
     describe('explicit admin credit issuer', () => {
         it('signs with the selected wallet and records its transaction hash', async () => {
             const {request, issuer, currency, clearWallet, odoo} = requestFixture()
